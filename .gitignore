@@ -1,56 +1,47 @@
-# scala 3
-.tasty
-*.tasty
-
 # sbt
-project/project/
-project/target/
 target/
-.vscode/
-# intellij idea
-*.log
-*.iml
-*.ipr
-*.iws
-.idea
-.bsp
-.run/*
-
-# metals
-# build tool specific entries
-.bloop
-target
-project/project
-/.bsp/*
-.bloop
-.metals
-metals.mv.db
-metals.lock.db
-metals.sbt
-project/metals.sbt
-src/main/resources/serverkeystore.p12
-# PSQL Data
-postgres-data
-
-# mac
-.DS_Store
-
-# other?
+dist/*
+lib_managed/
+src_managed/
+project/boot/
+project/plugins/project/
+project/local-plugins.sbt
+local.sbt
 .history
-.scala_dependencies
-.cache-main
+.sbt-scripted/
+# SemanticDB for the build definition, written on reload when semanticdbEnabled is set globally
+*.sbt.semanticdb
 
-#general
-*.class
-.scala-build/
-/kafka/logs
+# Scala CLI
+/.scala-build
 
-/scala2-examples/target/
+# Build servers (BSP, Bloop)
+.bsp
+.bloop/
 
-/scala3-examples/target/
+# Metals
+.metals/
+# Generated in project/ and its nested builds
+metals.sbt
 
+# ENSIME
+.ensime
+.ensime_cache/
+
+# IntelliJ IDEA
+.idea
+.idea_modules
+/.worksheet/
+
+# VS Code
+.vscode/
+
+# Claude Code and MCP
 .claude/
 .mcp.json
 
-# SemanticDB for the build definition, written on reload when semanticdbEnabled is set globally
-*.sbt.semanticdb
+# Logs
+logs
+
+# macOS
+.DS_Store
