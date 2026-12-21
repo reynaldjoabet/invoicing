@@ -20,17 +20,17 @@ object Dependencies {
     val uuidGenerator   = "5.2.0"
     val hedgehog        = "0.15.1"
     val scalacheck      = "1.20.0"
-    val munit           = "1.3.6"
+    val munit           = "1.3.7"
     val munitCatsEffect = "2.2.1"
 
     // --- DB ---
     val skunk    = "2.0.0-RC3"
     val hikaricp = "7.1.0"
-    val flyway   = "13.14.0"
+    val flyway   = "13.15.0"
     val postgres = "42.7.15"
 
     // --- Security ---
-    val jwtScala         = "12.0.0"
+    val jwtScala         = "12.0.1"
     val bouncycastle     = "1.87"
     val password4j       = "1.8.4"
     val auth0            = "4.6.2"
@@ -40,7 +40,7 @@ object Dependencies {
 
     // --- Logging ---
     val log4cats = "2.8.0"
-    val logback  = "1.6.8"
+    val logback  = "1.6.10"
 
     // --- Cache ---
     val caffeine = "3.3.1"
