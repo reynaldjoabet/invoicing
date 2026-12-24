@@ -77,9 +77,9 @@ object EinNumber extends RefinedType[String, FixedLength[9] & Match["^[0-9]{9}$"
 type CountryCode = CountryCode.T
 object CountryCode extends RefinedType[String, Match["^[A-Z]{2}$"]] {
 
-  val US: CountryCode = CountryCode.applyUnsafe("US")
-  val GB: CountryCode = CountryCode.applyUnsafe("GB")
-  val DE: CountryCode = CountryCode.applyUnsafe("DE")
+  val US: CountryCode = CountryCode("US")
+  val GB: CountryCode = CountryCode("GB")
+  val DE: CountryCode = CountryCode("DE")
 
 }
 
@@ -93,9 +93,9 @@ object CurrencyCode extends RefinedType[String, Match["^[A-Z]{3}$"]] {
 
   given CanEqual[T, T] = CanEqual.derived
 
-  val USD: CurrencyCode = CurrencyCode.applyUnsafe("USD")
-  val EUR: CurrencyCode = CurrencyCode.applyUnsafe("EUR")
-  val GBP: CurrencyCode = CurrencyCode.applyUnsafe("GBP")
+  val USD: CurrencyCode = CurrencyCode("USD")
+  val EUR: CurrencyCode = CurrencyCode("EUR")
+  val GBP: CurrencyCode = CurrencyCode("GBP")
 
 }
 
@@ -117,12 +117,7 @@ object TaxMinor extends RefinedType[Long, GreaterEqual[0]] {}
   * Quantity for an invoice line: positive decimal (3 hours, 1.5 widgets, ...).
   */
 type LineQty = LineQty.T
-object LineQty extends RefinedType[BigDecimal, Pure] {
-
-  def positive(b: BigDecimal): Either[String, LineQty] =
-    if (b > 0) Right(LineQty.assume(b)) else Left(s"qty must be > 0: $b")
-
-}
+object LineQty extends RefinedType[BigDecimal, Positive] {}
 
 /**
   * Tax rate in basis points (0..10_000 = 0%..100%).
@@ -219,7 +214,17 @@ enum AgreementStatus derives CanEqual {
 }
 
 enum InvoiceStatus derives CanEqual {
+
   case Draft, Sent, Paid, PartiallyPaid, Cancelled, Overdue
+
+  /**
+    * Is the invoice waiting for money?
+    */
+  def payable: Boolean = this match {
+    case Sent | Overdue | PartiallyPaid => true
+    case Draft | Paid | Cancelled       => false
+  }
+
 }
 
 enum InvoiceDeliveryMode derives CanEqual {

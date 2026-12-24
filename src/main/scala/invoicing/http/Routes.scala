@@ -2,7 +2,6 @@ package invoicing.http
 
 import java.util.UUID
 
-//import org.http4s.circe.CirceEntityEncoder.circeEntityEncoder
 import cats.effect.*
 import cats.syntax.all.*
 
@@ -13,6 +12,7 @@ import io.circe.syntax.*
 import org.http4s.*
 import org.http4s.circe.CirceEntityCodec.*
 import org.http4s.dsl.Http4sDsl
+import org.typelevel.ci.*
 
 // http4s matches requests on Method and Uri.Path. They are library types we cannot annotate
 // with `derives CanEqual`, so strictEquality needs them opted in explicitly.
@@ -50,30 +50,98 @@ final class Routes[F[_]: Concurrent: Clock](
 
   // ----- principals -----
 
-  private object PrincipalOf {
+  private def userOf(req: Request[F]): Option[UserId] =
+    uuidHeader(req, ci"X-User-Id").map(UserId.assume)
 
-    def unapply(req: Request[F]): Option[(UserId, BusinessId)] =
-      for {
-        uHdr <- req.headers.get(org.typelevel.ci.CIString("X-User-Id"))
-        bHdr <- req.headers.get(org.typelevel.ci.CIString("X-Business-Id"))
-        u    <- scala.util.Try(UUID.fromString(uHdr.head.value)).toOption.map(UserId.assume)
-        b    <- scala.util.Try(UUID.fromString(bHdr.head.value)).toOption.map(BusinessId.assume)
-      } yield (u, b)
-
-  }
+  private def uuidHeader(req: Request[F], name: CIString): Option[UUID] =
+    req.headers.get(name).flatMap(values => uuidVar(values.head.value, identity))
 
   /**
-    * Returns Right if the principal has a membership in the asserted business.
+    * Returns Right if the principal is an accepted member of the asserted business.
     */
   private def authBusiness(req: Request[F]): F[Either[Response[F], (UserId, BusinessId)]] =
-    PrincipalOf.unapply(req) match {
+    (userOf(req), uuidHeader(req, ci"X-Business-Id").map(BusinessId.assume)).tupled match {
       case None         => Forbidden().map(Left(_))
       case Some((u, b)) =>
-        businesses.membershipsFor(u).map(_.exists(_.businessId == b)).flatMap {
+        businesses.isMember(u, b).flatMap {
           case true  => Concurrent[F].pure(Right((u, b)))
           case false => Forbidden().map(Left(_))
         }
     }
+
+  /**
+    * The same for a route with a business in its path, which must be the asserted one.
+    */
+  private def authBusiness(
+      req: Request[F],
+      path: BusinessId
+  ): F[Either[Response[F], (UserId, BusinessId)]] =
+    authBusiness(req).flatMap {
+      case Right((_, bid)) if bid != path => Forbidden().map(Left(_))
+      case other                          => Concurrent[F].pure(other)
+    }
+
+  // ----- paging -----
+
+  /**
+    * Reads `limit` (1 to 200) and `before` (the last id of the previous page). None when one of
+    * them is there but malformed.
+    */
+  private def pageOf[Id](req: Request[F], toId: UUID => Id): Option[Page[Id]] = {
+    val params = req.uri.query.params
+    val size   = params.get("limit") match {
+      case None    => Some(PageSize.Default)
+      case Some(n) => n.toIntOption.flatMap(PageSize.option(_))
+    }
+    val before = params.get("before") match {
+      case None    => Some(None)
+      case Some(b) => uuidVar(b, toId).map(Some(_))
+    }
+    (before, size).mapN(Page(_, _))
+  }
+
+  // ----- errors -----
+
+  private def errorBody(error: Any): io.circe.Json = Map("error" -> error.toString).asJson
+
+  private def refused(error: InvoicingService.Error): F[Response[F]] = {
+    import InvoicingService.Error
+    error match {
+      case Error.NotFound                           => NotFound(errorBody(error))
+      case Error.AlreadySent | Error.NotCancellable => Conflict(errorBody(error))
+      case Error.BillerNotFound | Error.PayerNotFound | Error.KybNotApproved | Error.NoLines |
+          Error.InvalidDueDate | Error.AmountOutOfRange =>
+        BadRequest(errorBody(error))
+    }
+  }
+
+  private def refused(error: AgreementService.Error): F[Response[F]] = {
+    import AgreementService.Error
+    error match {
+      case Error.NotFound       => NotFound(errorBody(error))
+      case Error.WrongStatus    => Conflict(errorBody(error))
+      case Error.UnknownService => BadRequest(errorBody(error))
+    }
+  }
+
+  private def refused(error: PaymentService.Error): F[Response[F]] = {
+    import PaymentService.Error.*
+    error match {
+      case InvoiceNotFound                                                                    => NotFound(errorBody(error))
+      case NotPayable | PaymentInProgress                                                     => Conflict(errorBody(error))
+      case RailFailure                                                                        => BadGateway(errorBody(error))
+      case BankAccountNotFound | BankAccountMismatch | BillerNotApproved | BillerHasNoAccount =>
+        BadRequest(errorBody(error))
+    }
+  }
+
+  private def refused(error: Onboarding.Error): F[Response[F]] = {
+    import Onboarding.Error.*
+    error match {
+      case InviteeNotFound | InvitationNotFound => NotFound(errorBody(error))
+      case NeedVatOrEin                         => BadRequest(errorBody(error))
+    }
+  }
 
   // ----- path vars -----
 
@@ -111,7 +179,8 @@ final class Routes[F[_]: Concurrent: Clock](
           case Left(Auth.Error.EmailTaken)      => Conflict(Map("error" -> "email_taken").asJson)
           case Left(Auth.Error.PasswordTooWeak) =>
             BadRequest(Map("error" -> "password_too_weak").asJson)
-          case Left(other) => BadRequest(Map("error" -> other.toString).asJson)
+          case Left(Auth.Error.InvalidCredentials) =>
+            Forbidden(Map("error" -> "invalid").asJson)
         }
       }
 
@@ -128,9 +197,9 @@ final class Routes[F[_]: Concurrent: Clock](
     // ----- onboarding: businesses, KYB, members -----
 
     case req @ POST -> Root / "businesses" =>
-      PrincipalOf.unapply(req) match {
-        case None           => Forbidden()
-        case Some((uid, _)) =>
+      userOf(req) match {
+        case None      => Forbidden()
+        case Some(uid) =>
           req
             .as[Json.CreateBusinessBody]
             .flatMap(b =>
@@ -138,13 +207,13 @@ final class Routes[F[_]: Concurrent: Clock](
                 .createBusiness(uid, b.name, b.country, b.vat, b.ein, b.defaultCurrency)
                 .flatMap {
                   case Right(biz) => Created(biz)
-                  case Left(err)  => BadRequest(Map("error" -> err.toString).asJson)
+                  case Left(err)  => refused(err)
                 }
             )
       }
 
     case req @ POST -> Root / "businesses" / BizVar(bid) / "kyb" =>
-      authBusiness(req).flatMap {
+      authBusiness(req, bid).flatMap {
         case Left(r)  => Concurrent[F].pure(r)
         case Right(_) =>
           onboarding
@@ -153,18 +222,24 @@ final class Routes[F[_]: Concurrent: Clock](
       }
 
     case req @ POST -> Root / "businesses" / BizVar(bid) / "members" =>
-      authBusiness(req).flatMap {
+      authBusiness(req, bid).flatMap {
         case Left(r)  => Concurrent[F].pure(r)
         case Right(_) =>
           req
             .as[Json.InviteMemberBody]
-            .flatMap(b => onboarding.inviteMember(bid, b.email, b.role).flatMap(Created(_)))
+            .flatMap(b =>
+              onboarding
+                .inviteMember(bid, b.email, b.role)
+                .flatMap(_.fold(refused(_), Created(_)))
+            )
       }
 
+    // Only the user: the invitee isn't a member of the business yet.
     case req @ POST -> Root / "memberships" / MemVar(mid) / "accept" =>
-      authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) => businesses.acceptMembership(mid).flatMap(_ => NoContent())
+      userOf(req) match {
+        case None      => Forbidden()
+        case Some(uid) =>
+          onboarding.acceptInvitation(mid, uid).flatMap(_.fold(refused(_), _ => NoContent()))
       }
 
     // ----- bank accounts -----
@@ -237,8 +312,9 @@ final class Routes[F[_]: Concurrent: Clock](
 
     case req @ POST -> Root / "biller" / "services" / ServiceVar(sid) / "archive" =>
       authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) => services.archive(sid).flatMap(_ => NoContent())
+        case Left(r)         => Concurrent[F].pure(r)
+        case Right((_, bid)) =>
+          services.archive(sid, bid).flatMap(done => if (done) NoContent() else NotFound())
       }
 
     // ----- biller: agreements -----
@@ -252,20 +328,23 @@ final class Routes[F[_]: Concurrent: Clock](
             .flatMap(b =>
               agreementSvc
                 .draft(bid, b.payerId, b.title, b.body, b.currency, b.serviceIds)
-                .flatMap(Created(_))
+                .flatMap(_.fold(refused(_), Created(_)))
             )
       }
 
     case req @ POST -> Root / "biller" / "agreements" / AgreementVar(aid) / "send" =>
       authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) => agreementSvc.send(aid).flatMap(_ => Accepted())
+        case Left(r)         => Concurrent[F].pure(r)
+        case Right((_, bid)) =>
+          agreementSvc.send(aid, bid).flatMap(_.fold(refused(_), _ => Accepted()))
       }
 
     case req @ GET -> Root / "biller" / "agreements" =>
       authBusiness(req).flatMap {
         case Left(r)         => Concurrent[F].pure(r)
-        case Right((_, bid)) => agreements.listForBiller(bid).flatMap(Ok(_))
+        case Right((_, bid)) =>
+          pageOf(req, AgreementId.assume)
+            .fold(BadRequest())(page => agreements.listForBiller(bid, page).flatMap(Ok(_)))
       }
 
     // ----- biller: invoices -----
@@ -292,33 +371,30 @@ final class Routes[F[_]: Concurrent: Clock](
                 b.deliveryMode,
                 b.notes
               )
-              .flatMap {
-                case Right(i)  => Created(i)
-                case Left(err) => BadRequest(Map("error" -> err.toString).asJson)
-              }
+              .flatMap(_.fold(refused(_), Created(_)))
           }
       }
 
     case req @ POST -> Root / "biller" / "invoices" / InvoiceVar(iid) / "send" =>
       authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) =>
-          invoicingSvc.send(iid).flatMap {
-            case Right(i)  => Ok(i)
-            case Left(err) => BadRequest(Map("error" -> err.toString).asJson)
-          }
+        case Left(r)         => Concurrent[F].pure(r)
+        case Right((_, bid)) =>
+          invoicingSvc.send(iid, bid).flatMap(_.fold(refused(_), Ok(_)))
       }
 
     case req @ POST -> Root / "biller" / "invoices" / InvoiceVar(iid) / "cancel" =>
       authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) => invoicingSvc.cancel(iid).flatMap(_ => NoContent())
+        case Left(r)         => Concurrent[F].pure(r)
+        case Right((_, bid)) =>
+          invoicingSvc.cancel(iid, bid).flatMap(_.fold(refused(_), _ => NoContent()))
       }
 
     case req @ GET -> Root / "biller" / "invoices" =>
       authBusiness(req).flatMap {
         case Left(r)         => Concurrent[F].pure(r)
-        case Right((_, bid)) => invoices.listForBiller(bid).flatMap(Ok(_))
+        case Right((_, bid)) =>
+          pageOf(req, InvoiceId.assume)
+            .fold(BadRequest())(page => invoices.listForBiller(bid, page).flatMap(Ok(_)))
       }
 
     // ----- payer: incoming -----
@@ -326,45 +402,48 @@ final class Routes[F[_]: Concurrent: Clock](
     case req @ GET -> Root / "payer" / "agreements" =>
       authBusiness(req).flatMap {
         case Left(r)         => Concurrent[F].pure(r)
-        case Right((_, bid)) => agreements.listForPayer(bid).flatMap(Ok(_))
+        case Right((_, bid)) =>
+          pageOf(req, AgreementId.assume)
+            .fold(BadRequest())(page => agreements.listForPayer(bid, page).flatMap(Ok(_)))
       }
 
     case req @ POST -> Root / "payer" / "agreements" / AgreementVar(aid) / "sign" =>
       authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) => agreementSvc.sign(aid).flatMap(_ => NoContent())
+        case Left(r)         => Concurrent[F].pure(r)
+        case Right((_, bid)) =>
+          agreementSvc.sign(aid, bid).flatMap(_.fold(refused(_), _ => NoContent()))
       }
 
     case req @ POST -> Root / "payer" / "agreements" / AgreementVar(aid) / "reject" =>
       authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) => agreementSvc.reject(aid).flatMap(_ => NoContent())
+        case Left(r)         => Concurrent[F].pure(r)
+        case Right((_, bid)) =>
+          agreementSvc.reject(aid, bid).flatMap(_.fold(refused(_), _ => NoContent()))
       }
 
     case req @ GET -> Root / "payer" / "invoices" =>
       authBusiness(req).flatMap {
         case Left(r)         => Concurrent[F].pure(r)
-        case Right((_, bid)) => invoices.listForPayer(bid).flatMap(Ok(_))
+        case Right((_, bid)) =>
+          pageOf(req, InvoiceId.assume)
+            .fold(BadRequest())(page => invoices.listForPayer(bid, page).flatMap(Ok(_)))
       }
 
     case req @ POST -> Root / "payer" / "invoices" / InvoiceVar(iid) / "pay" =>
       authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) =>
+        case Left(r)         => Concurrent[F].pure(r)
+        case Right((_, bid)) =>
           req
             .as[Json.PayInvoiceBody]
             .flatMap(b =>
-              paymentSvc.pay(iid, b.bankAccountId).flatMap {
-                case Right(p)  => Created(p)
-                case Left(err) => BadRequest(Map("error" -> err.toString).asJson)
-              }
+              paymentSvc.pay(iid, bid, b.bankAccountId).flatMap(_.fold(refused(_), Created(_)))
             )
       }
 
     case req @ GET -> Root / "payer" / "invoices" / InvoiceVar(iid) / "payments" =>
       authBusiness(req).flatMap {
-        case Left(r)  => Concurrent[F].pure(r)
-        case Right(_) => payments.listFor(iid).flatMap(Ok(_))
+        case Left(r)         => Concurrent[F].pure(r)
+        case Right((_, bid)) => payments.listFor(iid, bid).flatMap(Ok(_))
       }
 
     // ----- admin: simple user search -----

@@ -1,7 +1,6 @@
 package invoicing.db
 
 import cats.effect.*
-import cats.syntax.all.*
 
 import invoicing.domain.*
 import skunk.*
@@ -21,11 +20,11 @@ object BankAccounts {
 
   def make[F[_]: Concurrent](pool: Resource[F, Session[F]]): BankAccounts[F] = new BankAccounts[F] {
     def add(a: BankAccount): F[BankAccount] =
-      pool.use(_.prepare(Q.insert).flatMap(_.unique(a)))
+      pool.use(_.unique(Q.insert)(a))
     def listFor(businessId: BusinessId): F[List[BankAccount]] =
-      pool.use(_.prepare(Q.listFor).flatMap(_.stream(businessId, 16).compile.toList))
+      pool.use(_.execute(Q.listFor)(businessId))
     def find(id: BankAccountId): F[Option[BankAccount]] =
-      pool.use(_.prepare(Q.byId).flatMap(_.option(id)))
+      pool.use(_.option(Q.byId)(id))
   }
 
   private object Q {
@@ -34,7 +33,7 @@ object BankAccounts {
       sql"""INSERT INTO bank_accounts (id, business_id, account_type, holder_name,
                                        iban, bic, routing_number, account_number,
                                        currency, is_default, created_at)
-            VALUES $accountC
+            VALUES ${accountC.values}
             RETURNING id, business_id, account_type, holder_name, iban, bic,
                       routing_number, account_number, currency, is_default, created_at""".query(
         accountC
@@ -44,7 +43,7 @@ object BankAccounts {
       sql"""SELECT id, business_id, account_type, holder_name, iban, bic,
                    routing_number, account_number, currency, is_default, created_at
             FROM bank_accounts WHERE business_id = $businessIdC
-            ORDER BY is_default DESC, created_at""".query(accountC)
+            ORDER BY is_default DESC, created_at, id LIMIT 200""".query(accountC)
 
     val byId: Query[BankAccountId, BankAccount] =
       sql"""SELECT id, business_id, account_type, holder_name, iban, bic,

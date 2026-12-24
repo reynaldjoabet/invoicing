@@ -1,13 +1,12 @@
 package invoicing.db
 
-import java.time.{Instant, LocalDate, ZoneOffset}
+import java.time.{Instant, ZoneOffset}
 
 import invoicing.domain.*
 import skunk.*
 import skunk.codec.all.*
-import org.typelevel.twiddles.syntax.*
-import io.github.iltotore.iron.constraint.all.*
-import io.github.iltotore.iron.skunk.*
+import skunk.data.Arr
+import skunk.implicits.*
 
 object Codecs {
 
@@ -23,61 +22,30 @@ object Codecs {
   val paymentId: Codec[PaymentId]         = uuid.imap(PaymentId.assume)(_.value)
 
   // ---- scalars ----
-  val email: Codec[Email]               = varchar(254).refined[EmailConstraint].imap(Email.assume)(_.value)
-  val passwordHash: Codec[PasswordHash] = varchar(120).imap(PasswordHash.assume)(_.value)
+  // `either` checks what the database returns against the type's own rule.
+  val email: Codec[Email]                 = varchar(254).eimap(Email.either(_))(_.value)
+  val passwordHash: Codec[PasswordHash]   = varchar(120).eimap(PasswordHash.either(_))(_.value)
+  val fullName: Codec[FullName]           = varchar(200).eimap(FullName.either(_))(_.value)
+  val businessName: Codec[BusinessName]   = varchar(200).eimap(BusinessName.either(_))(_.value)
+  val countryCode: Codec[CountryCode]     = bpchar(2).eimap(CountryCode.either(_))(_.value)
+  val vatNumber: Codec[VatNumber]         = varchar(16).eimap(VatNumber.either(_))(_.value)
+  val einNumber: Codec[EinNumber]         = bpchar(9).eimap(EinNumber.either(_))(_.value)
+  val currency: Codec[CurrencyCode]       = bpchar(3).eimap(CurrencyCode.either(_))(_.value)
+  val amountMinor: Codec[AmountMinor]     = int8.eimap(AmountMinor.either(_))(_.value)
+  val taxMinor: Codec[TaxMinor]           = int8.eimap(TaxMinor.either(_))(_.value)
+  val lineQty: Codec[LineQty]             = numeric(38, 18).eimap(LineQty.either(_))(_.value)
+  val taxBps: Codec[TaxBps]               = int4.eimap(TaxBps.either(_))(_.value)
+  val iban: Codec[Iban]                   = varchar(34).eimap(Iban.either(_))(_.value)
+  val bic: Codec[Bic]                     = varchar(11).eimap(Bic.either(_))(_.value)
+  val routingNumber: Codec[RoutingNumber] = bpchar(9).eimap(RoutingNumber.either(_))(_.value)
+  val accountNumber: Codec[AccountNumber] = varchar(34).eimap(AccountNumber.either(_))(_.value)
+  val invoiceNumber: Codec[InvoiceNumber] = varchar(40).eimap(InvoiceNumber.either(_))(_.value)
+  val title: Codec[Title]                 = varchar(200).eimap(Title.either(_))(_.value)
+  val body: Codec[Body]                   = text.eimap(Body.either(_))(_.value)
+  val pageSize: Codec[PageSize]           = int4.eimap(PageSize.either(_))(size => size)
 
-  val fullName: Codec[FullName] =
-    varchar(200).refined[Not[Blank] & MaxLength[200]].imap(FullName.assume)(_.value)
-
-  val businessName: Codec[BusinessName] =
-    varchar(200).refined[Not[Blank] & MaxLength[200]].imap(BusinessName.assume)(_.value)
-
-  val countryCode: Codec[CountryCode] =
-    bpchar(2).refined[Match["^[A-Z]{2}$"]].imap(CountryCode.assume)(_.value)
-
-  val vatNumber: Codec[VatNumber] =
-    varchar(16).refined[Match["^[A-Z]{2}[A-Z0-9]{8,12}$"]].imap(VatNumber.assume)(_.value)
-
-  val einNumber: Codec[EinNumber] =
-    bpchar(9).refined[FixedLength[9] & Match["^[0-9]{9}$"]].imap(EinNumber.assume)(_.value)
-
-  val currency: Codec[CurrencyCode] =
-    bpchar(3).refined[Match["^[A-Z]{3}$"]].imap(CurrencyCode.assume)(_.value)
-
-  val amountMinor: Codec[AmountMinor] = int8.refined[Positive].imap(AmountMinor.assume)(_.value)
-  val taxMinor: Codec[TaxMinor]       = int8.refined[GreaterEqual[0]].imap(TaxMinor.assume)(_.value)
-  val lineQty: Codec[LineQty]         = numeric.eimap[LineQty](LineQty.positive)(_.value)
-
-  val taxBps: Codec[TaxBps] =
-    int4.refined[GreaterEqual[0] & LessEqual[10_000]].imap(TaxBps.assume)(_.value)
-
-  val iban: Codec[Iban] =
-    varchar(34)
-      .refined[MinLength[15] & MaxLength[34] & Match["^[A-Z]{2}[0-9]{2}[A-Z0-9]+$"]]
-      .imap(Iban.assume)(_.value)
-
-  val bic: Codec[Bic] =
-    varchar(11)
-      .refined[(MinLength[8] & MaxLength[11]) & Match["^[A-Z0-9]{8}([A-Z0-9]{3})?$"]]
-      .imap(Bic.assume)(_.value)
-
-  val routingNumber: Codec[RoutingNumber] =
-    bpchar(9).refined[FixedLength[9] & Match["^[0-9]{9}$"]].imap(RoutingNumber.assume)(_.value)
-
-  val accountNumber: Codec[AccountNumber] =
-    varchar(34)
-      .refined[MinLength[6] & MaxLength[34] & Match["^[A-Z0-9]+$"]]
-      .imap(AccountNumber.assume)(_.value)
-
-  val invoiceNumber: Codec[InvoiceNumber] =
-    varchar(40)
-      .refined[MinLength[1] & MaxLength[40] & Match["^[A-Z0-9][A-Z0-9/-]{0,39}$"]]
-      .imap(InvoiceNumber.assume)(_.value)
-
-  val title: Codec[Title] =
-    varchar(200).refined[Not[Blank] & MaxLength[200]].imap(Title.assume)(_.value)
-
-  val body: Codec[Body] = text.refined[Not[Blank] & MaxLength[8000]].imap(Body.assume)(_.value)
+  private val serviceIds: Codec[List[ServiceId]] =
+    _uuid.imap(_.flattenTo(List).map(ServiceId.assume))(ids => Arr(ids.map(_.value)*))
 
   // ---- enums ----
   val businessRole: Codec[BusinessRole] = varchar(16).eimap(BusinessRole.parse)(BusinessRole.render)
@@ -173,223 +141,45 @@ object Codecs {
     case BankAccountType.Other => "other"
   }
 
-  private val instant: Codec[java.time.Instant] =
+  private val instant: Codec[Instant] =
     timestamptz.imap(_.toInstant)(_.atOffset(ZoneOffset.UTC))
 
   // ---- aggregates ----
-  // skunk 1.x's `*:` chain produces right-nested Tuple2 pairs `(A, (B, (C, ...)))`.
-  // Case class Mirrors are flat tuples `(A, B, C, ...)`, so `.to[T]` cannot derive
-  // an Iso for >2 fields. We bridge with explicit `imap` and nested destructuring.
+  // Fields in the order of the case class, which is also the order of the columns in the queries.
 
   val user: Codec[User] =
-    (userId *: email *: passwordHash *: fullName *: instant).imap {
-      case (id, (em, (pw, (fn, ca)))) =>
-        User(id, em, pw, fn, ca)
-    }(u => (u.id, (u.email, (u.passwordHash, (u.fullName, u.createdAt)))))
+    (userId *: email *: passwordHash *: fullName *: instant).to[User]
 
   val business: Codec[Business] =
-    (businessId *: businessName *: countryCode *: vatNumber.opt *: einNumber.opt *: currency *: kybStatus *: instant)
-      .imap { case (id, (nm, (co, (vt, (en, (cu, (ks, ca))))))) =>
-        Business(id, nm, co, vt, en, cu, ks, ca)
-      }(b =>
-        (
-          b.id,
-          (b.name, (b.country, (b.vat, (b.ein, (b.defaultCurrency, (b.kybStatus, b.createdAt))))))
-        )
-      )
+    (businessId *: businessName *: countryCode *: vatNumber.opt *: einNumber.opt *: currency *:
+      kybStatus *: instant).to[Business]
 
   val membership: Codec[Membership] =
-    (membershipId *: userId *: businessId *: businessRole *: instant *: instant.opt).imap {
-      case (id, (uid, (bid, (r, (ia, aa))))) => Membership(id, uid, bid, r, ia, aa)
-    }(m => (m.id, (m.userId, (m.businessId, (m.role, (m.invitedAt, m.acceptedAt))))))
+    (membershipId *: userId *: businessId *: businessRole *: instant *: instant.opt).to[Membership]
 
   val bankAccount: Codec[BankAccount] =
-    (bankAccountId *: businessId *: bankAccountType *: fullName *:
-      iban.opt *: bic.opt *: routingNumber.opt *: accountNumber.opt *:
-      currency *: bool *: instant).imap {
-      case (id, (bid, (at, (hn, (ib, (bi, (rn, (an, (cu, (df, ca)))))))))) =>
-        BankAccount(id, bid, at, hn, ib, bi, rn, an, cu, df, ca)
-    }(a =>
-      (
-        a.id,
-        (
-          a.businessId,
-          (
-            a.accountType,
-            (
-              a.holderName,
-              (
-                a.iban,
-                (
-                  a.bic,
-                  (a.routingNumber, (a.accountNumber, (a.currency, (a.isDefault, a.createdAt))))
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+    (bankAccountId *: businessId *: bankAccountType *: fullName *: iban.opt *: bic.opt *:
+      routingNumber.opt *: accountNumber.opt *: currency *: bool *: instant).to[BankAccount]
 
   val service: Codec[Service] =
     (serviceId *: businessId *: title *: body *: serviceKind *: recurringInterval.opt *:
-      amountMinor *: currency *: taxBps *: bool *: instant).imap {
-      case (id, (bid, (t, (d, (k, (iv, (up, (cu, (tb, (ar, ca)))))))))) =>
-        Service(id, bid, t, d, k, iv, up, cu, tb, ar, ca)
-    }(s =>
-      (
-        s.id,
-        (
-          s.billerId,
-          (
-            s.title,
-            (
-              s.description,
-              (
-                s.kind,
-                (
-                  s.interval,
-                  (s.unitPriceMinor, (s.currency, (s.taxBps, (s.archived, s.createdAt))))
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+      amountMinor *: currency *: taxBps *: bool *: instant).to[Service]
 
-  // Agreement is stored normalised with its services in `agreement_services`;
-  // we hydrate the `serviceIds` list in the repository layer rather than in
-  // the codec.
-  val agreementCore: Codec[
-    (
-        AgreementId,
-        BusinessId,
-        BusinessId,
-        Title,
-        Body,
-        CurrencyCode,
-        AgreementStatus,
-        Option[java.time.Instant],
-        Option[java.time.Instant],
-        Option[java.time.Instant],
-        java.time.Instant
-    )
-  ] =
+  val agreement: Codec[Agreement] =
     (agreementId *: businessId *: businessId *: title *: body *: currency *: agreementStatus *:
-      instant.opt *: instant.opt *: instant.opt *: instant).imap {
-      case (id, (bid, (pid, (t, (b, (cu, (st, (sa, (sgn, (ta, ca)))))))))) =>
-        (id, bid, pid, t, b, cu, st, sa, sgn, ta, ca)
-    } { case (id, bid, pid, t, b, cu, st, sa, sgn, ta, ca) =>
-      (id, (bid, (pid, (t, (b, (cu, (st, (sa, (sgn, (ta, ca))))))))))
-    }
+      serviceIds *: instant.opt *: instant.opt *: instant.opt *: instant).to[Agreement]
 
   val invoice: Codec[Invoice] =
     (invoiceId *: invoiceNumber *: businessId *: businessId *: agreementId.opt *: currency *:
-      amountMinor *: taxMinor *: amountMinor *: date *: date *:
-      invoiceStatus *: invoiceDeliveryMode *: body.opt *: instant *: instant.opt *: instant.opt)
-      .imap {
-        case (
-              id,
-              (
-                num,
-                (
-                  bid,
-                  (
-                    pid,
-                    (aid, (cu, (nm, (tm, (tot, (io, (du, (st, (dm, (nt, (ca, (sa, pa))))))))))))
-                  )
-                )
-              )
-            ) =>
-          Invoice(id, num, bid, pid, aid, cu, nm, tm, tot, io, du, st, dm, nt, ca, sa, pa)
-      }(i =>
-        (
-          i.id,
-          (
-            i.number,
-            (
-              i.billerId,
-              (
-                i.payerId,
-                (
-                  i.agreementId,
-                  (
-                    i.currency,
-                    (
-                      i.netMinor,
-                      (
-                        i.taxMinor,
-                        (
-                          i.totalMinor,
-                          (
-                            i.issuedOn,
-                            (
-                              i.dueOn,
-                              (
-                                i.status,
-                                (i.deliveryMode, (i.notes, (i.createdAt, (i.sentAt, i.paidAt))))
-                              )
-                            )
-                          )
-                        )
-                      )
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
+      amountMinor *: taxMinor *: amountMinor *: date *: date *: invoiceStatus *:
+      invoiceDeliveryMode *: body.opt *: instant *: instant.opt *: instant.opt).to[Invoice]
 
   val invoiceLine: Codec[InvoiceLine] =
     (invoiceLineId *: invoiceId *: serviceId.opt *: title *: lineQty *: amountMinor *: taxBps *:
-      amountMinor *: taxMinor *: amountMinor).imap {
-      case (id, (iid, (sid, (de, (qt, (up, (tb, (nm, (tm, tot))))))))) =>
-        InvoiceLine(id, iid, sid, de, qt, up, tb, nm, tm, tot)
-    }(l =>
-      (
-        l.id,
-        (
-          l.invoiceId,
-          (
-            l.serviceId,
-            (
-              l.description,
-              (l.quantity, (l.unitPriceMinor, (l.taxBps, (l.netMinor, (l.taxMinor, l.totalMinor)))))
-            )
-          )
-        )
-      )
-    )
+      amountMinor *: taxMinor *: amountMinor).to[InvoiceLine]
 
   val payment: Codec[Payment] =
-    (paymentId *: invoiceId *: bankAccountId *: amountMinor *: currency *:
-      numeric.opt *: paymentStatus *: varchar(128).opt *: varchar(512).opt *:
-      instant *: instant.opt).imap {
-      case (id, (iid, (bid, (am, (cu, (fx, (st, (rr, (fr, (ia, ca)))))))))) =>
-        Payment(id, iid, bid, am, cu, fx, st, rr, fr, ia, ca)
-    }(p =>
-      (
-        p.id,
-        (
-          p.invoiceId,
-          (
-            p.bankAccountId,
-            (
-              p.amountMinor,
-              (
-                p.currency,
-                (
-                  p.fxRateApplied,
-                  (p.status, (p.railRef, (p.failureReason, (p.initiatedAt, p.completedAt))))
-                )
-              )
-            )
-          )
-        )
-      )
-    )
+    (paymentId *: invoiceId *: bankAccountId *: amountMinor *: currency *: numeric(20, 10).opt *:
+      paymentStatus *: varchar(128).opt *: varchar(512).opt *: instant *: instant.opt).to[Payment]
 
 }

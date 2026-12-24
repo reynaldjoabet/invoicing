@@ -14,7 +14,6 @@ import org.http4s.server.middleware.Logger
 import org.typelevel.log4cats.slf4j.Slf4jLogger
 import org.typelevel.otel4s.metrics.MeterProvider
 import org.typelevel.otel4s.trace.TracerProvider
-import skunk.Session
 
 object Main extends IOApp.Simple {
 
@@ -30,11 +29,7 @@ object Main extends IOApp.Simple {
       for {
         cfg <- Resource.eval(AppConfig.load[IO])
 
-        pool <- Session
-                  .Builder[IO]
-                  .pooled(
-                    max = cfg.db.poolMax
-                  )
+        pool <- Database.pool[IO](cfg.db)
 
         // ---- repositories ----
         usersR   = Users.make[IO](pool)
@@ -51,21 +46,10 @@ object Main extends IOApp.Simple {
         notifications <- Resource.eval(Notifications.sandbox[IO](msg => logger.info(msg)))
         chatbot       <- Resource.eval(Chatbot.sandbox[IO])
 
-        // ---- contact lookup helper used by services ----
-        // Resolve a business -> its owner's email (first acceptedAt membership).
-        ownerContact: (invoicing.domain.BusinessId => IO[Option[invoicing.domain.Email]]) =
-          bid =>
-            for {
-              mems <- bizR.membersOf(bid)
-              owner =
-                mems.find(_.role == invoicing.domain.BusinessRole.Owner).orElse(mems.headOption)
-              email <- owner.flatTraverse(m => usersR.find(m.userId).map(_.map(_.email)))
-            } yield email
-
         // ---- application services ----
         authSvc      = Auth.make[IO](usersR)
         onboarding   = Onboarding.make[IO](usersR, bizR, kyb, notifications)
-        invoicingSvc = InvoicingService.make[IO](bizR, invoiceR, notifications, ownerContact)
+        invoicingSvc = InvoicingService.make[IO](bizR, invoiceR, notifications, bizR.contactEmail)
         paymentSvc   = PaymentService.make[IO](
                        invoiceR,
                        paymentR,
@@ -73,10 +57,10 @@ object Main extends IOApp.Simple {
                        bizR,
                        rail,
                        notifications,
-                       payerContact = ownerContact,
-                       billerContact = ownerContact
+                       payerContact = bizR.contactEmail,
+                       billerContact = bizR.contactEmail
                      )
-        agreementSvc = AgreementService.make[IO](agreeR, notifications, ownerContact)
+        agreementSvc = AgreementService.make[IO](agreeR, notifications, bizR.contactEmail)
 
         // ---- HTTP ----
         routes = new Routes[IO](

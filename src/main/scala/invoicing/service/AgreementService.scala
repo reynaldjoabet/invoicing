@@ -1,7 +1,5 @@
 package invoicing.service
 
-import java.time.Instant
-
 import cats.effect.*
 import cats.syntax.all.*
 
@@ -18,17 +16,45 @@ trait AgreementService[F[_]] {
       body: Body,
       currency: CurrencyCode,
       services: List[ServiceId]
-  ): F[Agreement]
+  ): F[Either[AgreementService.Error, Agreement]]
 
-  def send(id: AgreementId): F[Unit]
-  def sign(id: AgreementId): F[Unit]
-  def reject(id: AgreementId): F[Unit]
-  def terminate(id: AgreementId): F[Unit]
+  /**
+    * The biller sends its own draft to the payer.
+    */
+  def send(id: AgreementId, billerId: BusinessId): F[Either[AgreementService.Error, Agreement]]
+
+  def sign(id: AgreementId, payerId: BusinessId): F[Either[AgreementService.Error, Agreement]]
+  def reject(id: AgreementId, payerId: BusinessId): F[Either[AgreementService.Error, Agreement]]
+
+  /**
+    * Either side may end a signed agreement.
+    */
+  def terminate(id: AgreementId, partyId: BusinessId): F[Either[AgreementService.Error, Agreement]]
+
   def remind(id: AgreementId): F[Unit]
 
 }
 
 object AgreementService {
+
+  enum Error derives CanEqual {
+
+    /**
+      * A service of the draft doesn't exist or belongs to another biller.
+      */
+    case UnknownService
+
+    /**
+      * There is no such agreement, or it isn't this business's to change.
+      */
+    case NotFound
+
+    /**
+      * The agreement's status doesn't allow the change, such as signing one that wasn't sent.
+      */
+    case WrongStatus
+
+  }
 
   def make[F[_]: Sync](
       agreements: Agreements[F],
@@ -43,9 +69,9 @@ object AgreementService {
         body: Body,
         currency: CurrencyCode,
         services: List[ServiceId]
-    ): F[Agreement] =
+    ): F[Either[Error, Agreement]] =
       for {
-        now <- Sync[F].delay(Instant.now())
+        now <- Clock[F].realTimeInstant
         a    = Agreement(
               id = AgreementId.assume(UuidGen.next()),
               billerId = billerId,
@@ -61,31 +87,37 @@ object AgreementService {
               createdAt = now
             )
         saved <- agreements.create(a)
-      } yield saved
+      } yield saved.toRight(Error.UnknownService)
 
-    def send(id: AgreementId): F[Unit] =
-      for {
-        now <- Sync[F].delay(Instant.now())
-        _   <- agreements.updateStatus(id, AgreementStatus.Sent, now)
-        _   <- agreements.find(id).flatMap(_.traverse_(notifyPayer))
-      } yield ()
+    def send(id: AgreementId, billerId: BusinessId): F[Either[Error, Agreement]] =
+      Clock[F].realTimeInstant
+        .flatMap(agreements.markSent(id, billerId, _))
+        .flatTap(_.traverse_(notifyPayer))
+        .map(_.leftMap(toError))
 
-    def sign(id: AgreementId): F[Unit] =
-      Sync[F].delay(Instant.now()).flatMap(agreements.updateStatus(id, AgreementStatus.Signed, _))
+    def sign(id: AgreementId, payerId: BusinessId): F[Either[Error, Agreement]] =
+      Clock[F].realTimeInstant
+        .flatMap(agreements.markSigned(id, payerId, _))
+        .map(_.leftMap(toError))
 
-    def reject(id: AgreementId): F[Unit] =
-      Sync[F].delay(Instant.now()).flatMap(agreements.updateStatus(id, AgreementStatus.Rejected, _))
+    def reject(id: AgreementId, payerId: BusinessId): F[Either[Error, Agreement]] =
+      agreements.markRejected(id, payerId).map(_.leftMap(toError))
 
-    def terminate(id: AgreementId): F[Unit] =
-      Sync[F]
-        .delay(Instant.now())
-        .flatMap(agreements.updateStatus(id, AgreementStatus.Terminated, _))
+    def terminate(id: AgreementId, partyId: BusinessId): F[Either[Error, Agreement]] =
+      Clock[F].realTimeInstant
+        .flatMap(agreements.markTerminated(id, partyId, _))
+        .map(_.leftMap(toError))
 
     def remind(id: AgreementId): F[Unit] =
       agreements.find(id).flatMap(_.traverse_(notifyPayer))
 
     private def notifyPayer(a: Agreement): F[Unit] =
       contactFor(a.payerId).flatMap(_.traverse_(notifications.emailAgreementSent(_, a)))
+  }
+
+  private def toError(refused: Agreements.ChangeRefused): Error = refused match {
+    case Agreements.ChangeRefused.NotFound    => Error.NotFound
+    case Agreements.ChangeRefused.WrongStatus => Error.WrongStatus
   }
 
 }

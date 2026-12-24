@@ -1,7 +1,5 @@
 package invoicing.service
 
-import java.time.Instant
-
 import cats.effect.*
 import cats.syntax.all.*
 
@@ -31,19 +29,26 @@ trait Onboarding[F[_]] {
   def submitKyb(businessId: BusinessId): F[KybStatus]
   def refreshKyb(businessId: BusinessId, providerRef: String): F[KybStatus]
 
-  def inviteMember(businessId: BusinessId, email: Email, role: BusinessRole): F[Membership]
+  def inviteMember(
+      businessId: BusinessId,
+      email: Email,
+      role: BusinessRole
+  ): F[Either[Onboarding.Error, Membership]]
+
+  /**
+    * The user accepts their own invitation.
+    */
+  def acceptInvitation(
+      membershipId: MembershipId,
+      userId: UserId
+  ): F[Either[Onboarding.Error, Unit]]
 
 }
 
 object Onboarding {
 
-  sealed trait Error
-  object Error {
-
-    case object NeedVatOrEin     extends Error
-    case object BusinessNotFound extends Error
-    case object InviteeNotFound  extends Error
-
+  enum Error derives CanEqual {
+    case NeedVatOrEin, InviteeNotFound, InvitationNotFound
   }
 
   def make[F[_]: Sync](
@@ -65,7 +70,7 @@ object Onboarding {
         case (None, None) => Sync[F].pure(Left(Error.NeedVatOrEin))
         case _            =>
           for {
-            now <- Sync[F].delay(Instant.now())
+            now <- Clock[F].realTimeInstant
             b    = Business(
                   BusinessId.assume(UuidGen.next()),
                   name,
@@ -76,17 +81,15 @@ object Onboarding {
                   KybStatus.NotStarted,
                   now
                 )
-            saved <- businesses.create(b)
-            _     <- businesses.addMember(
-                   Membership(
-                     id = MembershipId.assume(UuidGen.next()),
-                     userId = userId,
-                     businessId = saved.id,
-                     role = BusinessRole.Owner,
-                     invitedAt = now,
-                     acceptedAt = Some(now)
-                   )
-                 )
+            owner = Membership(
+                      id = MembershipId.assume(UuidGen.next()),
+                      userId = userId,
+                      businessId = b.id,
+                      role = BusinessRole.Owner,
+                      invitedAt = now,
+                      acceptedAt = Some(now)
+                    )
+            saved <- businesses.create(b, owner)
           } yield Right(saved)
       }
 
@@ -109,9 +112,7 @@ object Onboarding {
             // Best-effort owner notification (skipped if we can't resolve a contact).
             _ <- notifications
                    .emailKybUpdate(
-                     b.country.value match {
-                       case _ => Email.assume("noreply@example.invalid") // resolved by lookup in production
-                     },
+                     Email("noreply@example.invalid"), // resolved by lookup in production
                      b.copy(kybStatus = out)
                    )
                    .attempt
@@ -129,26 +130,32 @@ object Onboarding {
           businesses.updateKyb(businessId, KybStatus.Pending).as(KybStatus.Pending)
       }
 
-    def inviteMember(businessId: BusinessId, email: Email, role: BusinessRole): F[Membership] =
+    def inviteMember(
+        businessId: BusinessId,
+        email: Email,
+        role: BusinessRole
+    ): F[Either[Error, Membership]] =
       users.findByEmail(email).flatMap {
-        case None =>
-          Sync[F].raiseError(new NoSuchElementException(s"no user with email ${email.value}"))
+        case None    => Sync[F].pure(Left(Error.InviteeNotFound))
         case Some(u) =>
-          Sync[F]
-            .delay(Instant.now())
-            .flatMap(now =>
-              businesses.addMember(
-                Membership(
-                  id = MembershipId.assume(UuidGen.next()),
-                  userId = u.id,
-                  businessId = businessId,
-                  role = role,
-                  invitedAt = now,
-                  acceptedAt = None
-                )
-              )
-            )
+          for {
+            now   <- Clock[F].realTimeInstant
+            member = Membership(
+                       id = MembershipId.assume(UuidGen.next()),
+                       userId = u.id,
+                       businessId = businessId,
+                       role = role,
+                       invitedAt = now,
+                       acceptedAt = None
+                     )
+            saved <- businesses.addMember(member)
+          } yield Right(saved)
       }
+
+    def acceptInvitation(membershipId: MembershipId, userId: UserId): F[Either[Error, Unit]] =
+      Clock[F].realTimeInstant
+        .flatMap(businesses.acceptMembership(membershipId, userId, _))
+        .map(accepted => Either.cond(accepted, (), Error.InvitationNotFound))
   }
 
 }

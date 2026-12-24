@@ -1,7 +1,5 @@
 package invoicing.service
 
-import java.time.Instant
-
 import cats.effect.*
 import cats.syntax.all.*
 
@@ -18,13 +16,8 @@ trait Auth[F[_]] {
 
 object Auth {
 
-  sealed trait Error derives CanEqual
-  object Error {
-
-    case object EmailTaken         extends Error
-    case object InvalidCredentials extends Error
-    case object PasswordTooWeak    extends Error
-
+  enum Error derives CanEqual {
+    case EmailTaken, InvalidCredentials, PasswordTooWeak
   }
 
   def make[F[_]: Sync](users: Users[F]): Auth[F] = new Auth[F] {
@@ -38,7 +31,7 @@ object Auth {
             case None    =>
               for {
                 hash <- Sync[F].delay(Password.hash(password).withBcrypt().getResult)
-                now  <- Sync[F].delay(Instant.now())
+                now  <- Clock[F].realTimeInstant
                 u     = User(
                       UserId.assume(UuidGen.next()),
                       email,
@@ -47,7 +40,8 @@ object Auth {
                       now
                     )
                 saved <- users.create(u)
-              } yield Right(saved)
+                // None: another signup took the address since the check above.
+              } yield saved.toRight(Error.EmailTaken)
           }
       }
 

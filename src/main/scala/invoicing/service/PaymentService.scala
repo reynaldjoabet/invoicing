@@ -1,7 +1,5 @@
 package invoicing.service
 
-import java.time.Instant
-
 import cats.effect.*
 import cats.syntax.all.*
 
@@ -21,8 +19,13 @@ import invoicing.external.{Notifications, PaymentRail}
   */
 trait PaymentService[F[_]] {
 
+  /**
+    * Pays an invoice addressed to `payerId`. Of several calls at once for one invoice, one reaches
+    * the rail; the others get `PaymentInProgress` or `NotPayable`.
+    */
   def pay(
       invoiceId: InvoiceId,
+      payerId: BusinessId,
       bankAccountId: BankAccountId
   ): F[Either[PaymentService.Error, Payment]]
 
@@ -39,15 +42,20 @@ trait PaymentService[F[_]] {
 
 object PaymentService {
 
-  sealed trait Error
-  object Error {
+  enum Error derives CanEqual {
 
-    case object InvoiceNotFound               extends Error
-    case object NotPayable                    extends Error
-    case object BankAccountNotFound           extends Error
-    case object BankAccountMismatch           extends Error
-    case object BillerNotApproved             extends Error
-    final case class RailFailure(msg: String) extends Error
+    case InvoiceNotFound
+    case NotPayable
+    case PaymentInProgress
+    case BankAccountNotFound
+    case BankAccountMismatch
+    case BillerNotApproved
+    case BillerHasNoAccount
+
+    /**
+      * The rail refused the transfer. The reason is on the stored payment.
+      */
+    case RailFailure
 
   }
 
@@ -62,15 +70,19 @@ object PaymentService {
       billerContact: BusinessId => F[Option[Email]]
   ): PaymentService[F] = new PaymentService[F] {
 
-    def pay(invoiceId: InvoiceId, bankAccountId: BankAccountId): F[Either[Error, Payment]] = {
+    def pay(
+        invoiceId: InvoiceId,
+        payerId: BusinessId,
+        bankAccountId: BankAccountId
+    ): F[Either[Error, Payment]] = {
       val gate: F[Either[Error, (Invoice, BankAccount)]] =
         for {
-          inv  <- invoices.find(invoiceId)
+          inv  <- invoices.find(invoiceId).map(_.filter(_.payerId == payerId))
           acct <- bankAccounts.find(bankAccountId)
         } yield (inv, acct) match {
           case (None, _)                                       => Left(Error.InvoiceNotFound)
           case (_, None)                                       => Left(Error.BankAccountNotFound)
-          case (Some(i), _) if !payable(i.status)              => Left(Error.NotPayable)
+          case (Some(i), _) if !i.status.payable               => Left(Error.NotPayable)
           case (Some(i), Some(a)) if a.businessId != i.payerId => Left(Error.BankAccountMismatch)
           case (Some(i), Some(a))                              => Right((i, a))
         }
@@ -103,78 +115,47 @@ object PaymentService {
         }
 
       val workflow: F[Either[Error, Payment]] =
-        for {
-          // Resolve the biller's default account (where funds land).
-          billerAccs <- bankAccounts.listFor(inv.billerId)
-          billerAcc  <- billerAccs
-                         .find(a => a.isDefault && a.currency == inv.currency)
-                         .orElse(billerAccs.headOption) match {
-                         case None =>
-                           Sync[F].raiseError[BankAccount](
-                             new RuntimeException("biller has no payout account")
-                           )
-                         case Some(a) => Sync[F].pure(a)
+        // The biller's default account in the invoice's currency is where funds land.
+        bankAccounts.listFor(inv.billerId).flatMap { billerAccs =>
+          billerAccs
+            .find(a => a.isDefault && a.currency == inv.currency)
+            .orElse(billerAccs.headOption) match {
+            case None            => Sync[F].pure(Left(Error.BillerHasNoAccount))
+            case Some(billerAcc) =>
+              for {
+                // FX if payer's account currency differs from invoice currency.
+                fxOpt <- if (payerAcc.currency == inv.currency) Sync[F].pure(None)
+                         else rail.fxRate(payerAcc.currency, inv.currency).map(Some(_))
+                now <- Clock[F].realTimeInstant
+                // We always settle in the invoice currency; the rail converts the amount for the
+                // payer's account.
+                payment = Payment(
+                            id = PaymentId.assume(UuidGen.next()),
+                            invoiceId = inv.id,
+                            bankAccountId = payerAcc.id,
+                            amountMinor = inv.totalMinor,
+                            currency = inv.currency,
+                            fxRateApplied = fxOpt,
+                            status = PaymentStatus.Initiated,
+                            railRef = None,
+                            failureReason = None,
+                            initiatedAt = now,
+                            completedAt = None
+                          )
+                // Not cancelable from here on: a client that hangs up must not leave a transfer
+                // whose result was never recorded.
+                out <- Sync[F].uncancelable { _ =>
+                         payments.start(payment, inv.payerId).flatMap {
+                           case Left(refused) => Sync[F].pure(Left(toError(refused)))
+                           case Right(saved)  => settle(inv, saved, payerAcc, billerAcc)
+                         }
                        }
-
-          // FX if payer's account currency differs from invoice currency.
-          fxOpt <-
-            if (payerAcc.currency == inv.currency) Sync[F].pure(Option.empty[BigDecimal])
-            else rail.fxRate(payerAcc.currency, inv.currency).map(Some(_))
-
-          // We always settle in the invoice currency; debit the payer's account
-          // for the converted amount. The rail computes settlement; here we just
-          // pass the invoice currency and amount.
-          paymentRow = Payment(
-                         id = PaymentId.assume(UuidGen.next()),
-                         invoiceId = inv.id,
-                         bankAccountId = payerAcc.id,
-                         amountMinor = inv.totalMinor,
-                         currency = inv.currency,
-                         fxRateApplied = fxOpt,
-                         status = PaymentStatus.Initiated,
-                         railRef = None,
-                         failureReason = None,
-                         initiatedAt = Instant.now(),
-                         completedAt = None
-                       )
-          saved   <- payments.insert(paymentRow)
-          receipt <- rail
-                       .transfer(
-                         payerAcc,
-                         billerAcc,
-                         inv.totalMinor,
-                         inv.currency,
-                         s"inv:${inv.number.value}"
-                       )
-                       .attempt
-          out <- receipt match {
-                   case Right(r) =>
-                     for {
-                       _ <- payments.updateStatus(
-                              saved.id,
-                              r.status,
-                              Some(r.railRef),
-                              None,
-                              Some(Instant.now())
-                            )
-                       _ <- if (r.status == PaymentStatus.Captured) markPaidAndNotify(inv)
-                            else Sync[F].unit
-                     } yield Right[Error, Payment](
-                       saved.copy(status = r.status, railRef = Some(r.railRef))
+                _ <- out.traverse_(p =>
+                       Sync[F].whenA(p.status == PaymentStatus.Captured)(notifyPaid(inv))
                      )
-                   case Left(err) =>
-                     val msg = Option(err.getMessage).getOrElse(err.getClass.getSimpleName)
-                     payments
-                       .updateStatus(
-                         saved.id,
-                         PaymentStatus.Failed,
-                         None,
-                         Some(msg),
-                         Some(Instant.now())
-                       )
-                       .as(Left[Error, Payment](Error.RailFailure(msg)))
-                 }
-        } yield out
+              } yield out
+          }
+        }
 
       billerGate.flatMap {
         case Left(err) => Sync[F].pure(Left(err))
@@ -182,19 +163,44 @@ object PaymentService {
       }
     }
 
-    private def markPaidAndNotify(inv: Invoice): F[Unit] =
+    /**
+      * Moves the money for a payment that is stored already, and records how it went.
+      */
+    private def settle(
+        inv: Invoice,
+        payment: Payment,
+        from: BankAccount,
+        to: BankAccount
+    ): F[Either[Error, Payment]] =
       for {
-        now <- Sync[F].delay(Instant.now())
-        _   <- invoices.markPaid(inv.id, now)
-        _   <-
-          billerContact(inv.billerId).flatMap(_.traverse_(notifications.emailInvoicePaid(_, inv)))
-        _ <- payerContact(inv.payerId).flatMap(_.traverse_(notifications.emailInvoicePaid(_, inv)))
-      } yield ()
+        receipt <-
+          rail
+            .transfer(from, to, inv.totalMinor, inv.currency, s"inv:${inv.number.value}")
+            .attempt
+        at  <- Clock[F].realTimeInstant
+        out <- receipt match {
+                 case Right(r) =>
+                   payments
+                     .complete(payment, r.status, Some(r.railRef), None, at)
+                     .map(Right(_))
+                 case Left(err) =>
+                   val msg = Option(err.getMessage).getOrElse(err.getClass.getSimpleName)
+                   payments
+                     .complete(payment, PaymentStatus.Failed, None, Some(msg), at)
+                     .as(Left(Error.RailFailure))
+               }
+      } yield out
 
-    private def payable(s: InvoiceStatus): Boolean = s match {
-      case InvoiceStatus.Sent | InvoiceStatus.Overdue | InvoiceStatus.PartiallyPaid => true
-      case _                                                                        => false
-    }
+    private def notifyPaid(inv: Invoice): F[Unit] =
+      List(billerContact(inv.billerId), payerContact(inv.payerId)).traverse_(
+        _.flatMap(_.traverse_(notifications.emailInvoicePaid(_, inv)))
+      )
+  }
+
+  private def toError(refused: Payments.StartRefused): Error = refused match {
+    case Payments.StartRefused.InvoiceNotFound   => Error.InvoiceNotFound
+    case Payments.StartRefused.NotPayable        => Error.NotPayable
+    case Payments.StartRefused.AlreadyInProgress => Error.PaymentInProgress
   }
 
 }

@@ -25,6 +25,8 @@ object RecurringInvoiceJob {
 
   final case class Summary(generated: Int, skipped: Int)
 
+  private val OneUnit: LineQty = LineQty.assume(BigDecimal(1))
+
   def make[F[_]: Concurrent](
       agreements: Agreements[F],
       services: Services[F],
@@ -36,12 +38,11 @@ object RecurringInvoiceJob {
 
     def runOnce(asOf: LocalDate): F[Summary] =
       for {
-        signed <- agreements.listSigned
-        pairs  <- signed.flatTraverse { a =>
-                   a.serviceIds
-                     .traverse(sid => services.find(sid).map(_.map((a, _))))
-                     .map(_.flatten)
-                 }
+        pairs <- fs2.Stream
+                   .unfoldLoopEval(Page.first[AgreementId])(signedPage)
+                   .flatMap(fs2.Stream.emits)
+                   .compile
+                   .toList
         summary <- pairs.foldM(Summary(0, 0)) { case (acc, (agr, svc)) =>
                      (svc.kind, svc.interval) match {
                        case (ServiceKind.Recurring, Some(interval)) =>
@@ -59,6 +60,21 @@ object RecurringInvoiceJob {
                    }
       } yield summary
 
+    /**
+      * One page of signed agreements, each with its services, and the page after it.
+      */
+    private def signedPage(
+        page: Page[AgreementId]
+    ): F[(List[(Agreement, Service)], Option[Page[AgreementId]])] =
+      for {
+        signed <- agreements.listSigned(page)
+        found  <- services.findAll(signed.flatMap(_.serviceIds).distinct)
+        byId    = found.map(svc => (svc.id.value, svc)).toMap
+        pairs   = signed.flatMap(a => a.serviceIds.flatMap(id => byId.get(id.value)).map((a, _)))
+        next    =
+          Option.when(signed.size == page.size)(page.copy(before = signed.lastOption.map(_.id)))
+      } yield (pairs, next)
+
     private def issueOne(
         agr: Agreement,
         svc: Service,
@@ -67,7 +83,7 @@ object RecurringInvoiceJob {
       val line = InvoicingService.LineInput(
         serviceId = Some(svc.id),
         description = svc.title,
-        quantity = LineQty.assume(BigDecimal(1)),
+        quantity = OneUnit,
         unitPriceMinor = svc.unitPriceMinor,
         taxBps = svc.taxBps
       )

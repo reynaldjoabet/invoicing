@@ -136,16 +136,20 @@ CREATE TABLE IF NOT EXISTS agreements (
     created_at      TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
--- Agreements.listForBiller / listForPayer: WHERE x_id = ? ORDER BY created_at DESC
+-- Agreements.listForBiller / listForPayer: WHERE x_id = ? AND (created_at, id) < (?, ?)
+-- ORDER BY created_at DESC, id DESC LIMIT ?. Each page starts reading where the last one ended.
 DROP INDEX IF EXISTS agreements_payer_idx;
 DROP INDEX IF EXISTS agreements_biller_idx;
-CREATE INDEX IF NOT EXISTS agreements_biller_created_idx ON agreements (biller_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS agreements_payer_created_idx  ON agreements (payer_id,  created_at DESC);
+DROP INDEX IF EXISTS agreements_biller_created_idx;
+DROP INDEX IF EXISTS agreements_payer_created_idx;
+CREATE INDEX IF NOT EXISTS agreements_biller_page_idx ON agreements (biller_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS agreements_payer_page_idx  ON agreements (payer_id,  created_at DESC, id DESC);
 
--- Agreements.listSigned (RecurringInvoiceJob): WHERE status = 'signed' ORDER BY created_at
+-- Agreements.listSigned (RecurringInvoiceJob): WHERE status = 'signed' AND id < ? ORDER BY id DESC
 -- Partial index: only the rows the job reads, already in the order it wants.
-CREATE INDEX IF NOT EXISTS agreements_signed_created_idx
-    ON agreements (created_at) WHERE status = 'signed';
+DROP INDEX IF EXISTS agreements_signed_created_idx;
+CREATE INDEX IF NOT EXISTS agreements_signed_page_idx
+    ON agreements (id DESC) WHERE status = 'signed';
 
 CREATE TABLE IF NOT EXISTS agreement_services (
     agreement_id  UUID NOT NULL REFERENCES agreements(id) ON DELETE CASCADE,
@@ -184,12 +188,15 @@ CREATE TABLE IF NOT EXISTS invoices (
     CONSTRAINT invoices_due_not_before_issue  CHECK (due_on >= issued_on)
 );
 
--- Invoices.listForBiller / listForPayer: WHERE x_id = ? ORDER BY created_at DESC.
--- status is intentionally not indexed, so markSent/markPaid/updateStatus stay HOT.
+-- Invoices.listForBiller / listForPayer: WHERE x_id = ? AND (created_at, id) < (?, ?)
+-- ORDER BY created_at DESC, id DESC LIMIT ?.
+-- status is intentionally not indexed, so markSent/cancel/markPaid stay HOT.
 DROP INDEX IF EXISTS invoices_payer_idx;
 DROP INDEX IF EXISTS invoices_biller_idx;
-CREATE INDEX IF NOT EXISTS invoices_biller_created_idx ON invoices (biller_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS invoices_payer_created_idx  ON invoices (payer_id,  created_at DESC);
+DROP INDEX IF EXISTS invoices_biller_created_idx;
+DROP INDEX IF EXISTS invoices_payer_created_idx;
+CREATE INDEX IF NOT EXISTS invoices_biller_page_idx ON invoices (biller_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS invoices_payer_page_idx  ON invoices (payer_id,  created_at DESC, id DESC);
 
 -- FK support for ON DELETE SET NULL; most invoices have no agreement, so partial.
 CREATE INDEX IF NOT EXISTS invoices_agreement_idx
@@ -258,11 +265,10 @@ CREATE INDEX IF NOT EXISTS payment_preferences_bank_account_idx
 
 -- ---------- Per-biller invoice number counter ----------
 
--- Invoices.nextNumber bumps this with a single
+-- Invoices.issue bumps this with a single
 --   INSERT ... ON CONFLICT (biller_id) DO UPDATE SET next_seq = next_seq + 1 RETURNING ...
--- The row lock serialises concurrent issuers per biller. Numbers are gap-free
--- only if the bump runs in the same transaction as the invoice insert; today
--- they run in separate transactions, so a failed insert leaves a gap.
+-- The row lock serialises concurrent issuers per biller. The bump runs in the same
+-- transaction as the invoice insert, so a failed insert leaves no gap in the numbers.
 -- (A Postgres SEQUENCE would never be gap-free and is the wrong tool here.)
 CREATE TABLE IF NOT EXISTS invoice_counters (
     biller_id  UUID   PRIMARY KEY REFERENCES businesses(id) ON DELETE CASCADE,
@@ -321,4 +327,4 @@ COMMIT;
 --
 -- Check that the list queries are index-only/sort-free, with async I/O stats:
 --     EXPLAIN (ANALYZE, BUFFERS, IO)
---     SELECT * FROM invoices WHERE biller_id = $1 ORDER BY created_at DESC;
+--     SELECT * FROM invoices WHERE biller_id = $1 ORDER BY created_at DESC, id DESC LIMIT 100;

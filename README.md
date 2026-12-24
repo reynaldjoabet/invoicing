@@ -6,9 +6,9 @@ preferences (auto-debit vs manual approval).
 
 ## Stack
 
-- Scala 3.3.6 — **braces-only** (`-no-indent`)
+- Scala 3.9.0 — **braces-only** (`-no-indent`)
 - [Iron](https://github.com/Iltotore/iron) + `iron-skunk` + `iron-circe`
-- [Skunk](https://typelevel.org/skunk/) on Postgres
+- [Skunk](https://typelevel.org/skunk/) on PostgreSQL 19 (`ON CONFLICT DO SELECT` needs 19)
 - http4s (Ember) + Circe + Cats Effect 3
 - bcrypt, log4cats / logback
 
@@ -44,7 +44,9 @@ as a header rather than two user records:
 
 A `Membership(user, business)` join table makes the user → business
 relationship many-to-many. Every business-scoped route looks up the membership
-and rejects (403) if the principal isn't a member. Switching modes is just
+and rejects (403) if the principal isn't a member who has accepted the
+invitation. Each change also names the acting business in its SQL, so another
+business's invoice or agreement is a 404. Switching modes is just
 switching the `X-Business-Id` header — the same User can be biller in one
 request and payer in the next.
 
@@ -54,8 +56,19 @@ request and payer in the next.
 to the invoice currency. If they differ it asks the rail for an FX rate and
 records it on the `payments` row (`fx_rate_applied`). The biller always lands
 funds in the invoice currency — the FX leg sits between the payer's debit and
-the biller's credit, exactly where a real rail would do it. See
+the biller's credit, exactly where a real rail would do it.
 
+## One payment at a time
+
+`Payments.start` locks the invoice's row, checks that the invoice is payable and
+has no open payment, and stores the new payment, all before the rail is called.
+The rail is called with no database connection held. `Payments.complete` then
+records the result and marks the invoice paid in one transaction. Repeated or
+simultaneous `pay` calls get a 409.
+
+If the server dies during the transfer, the payment stays `initiated` and the
+invoice can't be paid again or cancelled until someone has checked with the rail
+what happened. There is no job for that yet.
 
 ## API
 
@@ -108,6 +121,9 @@ POST /payer/invoices/{id}/pay          { bankAccountId }
 GET  /payer/invoices/{id}/payments
 ```
 
+Lists of invoices and agreements are paged, newest first: `?limit=` (1 to 200,
+default 100) and `?before=` with the last `id` of the previous page.
+
 ### Admin
 
 ```
@@ -126,6 +142,14 @@ export DB_NAME=invoicing
 sbt run
 ```
 
+`DB_HOST` (localhost), `DB_PORT` (5432) and `DB_POOL_MAX` (8) are optional.
+
+The tests start PostgreSQL 19 with Testcontainers, so Docker has to be running:
+
+```bash
+sbt testFull
+```
+
 All integrations (KYB, payment rail, notifications, chatbot) wire to sandbox
 implementations in `Main.scala`. Replace each one when you bring real
 credentials online — each is a single trait.
@@ -137,12 +161,15 @@ credentials online — each is a single trait.
 - **Webhook ingress**: Cloudpayments / Stripe / Modulr / Veratad-style webhook
   routes are not yet wired. Inbound callbacks should update payment / KYB
   status and bridge to the existing services.
-- **Recurring invoice job**: `RecurringInvoiceJob` has the shape but no SQL
-  query and no scheduler binding. Drop in a cron/fs2.Scheduler trigger.
+- **Recurring invoice job**: `RecurringInvoiceJob` has no query for the last
+  invoice of a service and no scheduler binding. Drop in a cron/fs2.Scheduler trigger.
 - **Per-pair payment preferences**: the table is modelled and the `payAuto`
   path on `PaymentService` is implemented; what's missing is the trigger that
   reads the pref when an invoice is `Sent` (likely from `InvoicingService.send`
   or a queue worker).
+- **Notifications**: emails are sent after the database change, not from an
+  outbox, so a crash in between loses the email.
+- **Admin route**: `GET /admin/users/{userId}` checks nothing about the caller.
 - **Reminder cadence + overdue sweep**: the `overdue` invoice status is in the
   enum and the schema check; a sweeper that flips `sent` → `overdue` when
   past the due date is TODO.
