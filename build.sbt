@@ -27,7 +27,9 @@ Global / onChangedBuildSource := ReloadOnSourceChanges
 
 lazy val root = (project in file("."))
   .settings(
-    name                 := "invoicing",
+    name := "invoicing",
+    // The PostgreSQL container is removed when the test JVM ends.
+    Test / fork          := true,
     libraryDependencies ++= Seq(
       core.catsEffect,
       core.fs2,
@@ -69,7 +71,8 @@ lazy val root = (project in file("."))
       observability.datadog,
       testing.munit,
       testing.munitCatsEffect,
-      testing.scalacheck
+      testing.scalacheck,
+      testing.testcontainersPostgres
     ) ++ http.http4s.core
       ++ json.jsoniter.core
       ++ observability.otel4s
