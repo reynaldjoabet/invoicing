@@ -57,6 +57,12 @@ object PaymentService {
       */
     case RailFailure
 
+    /**
+      * The rail didn't answer, so the money may have moved. The payment stays open; paying again
+      * from the same account after a minute repeats the same transfer and gets its result.
+      */
+    case OutcomeUnknown
+
   }
 
   def make[F[_]: Sync](
@@ -173,21 +179,32 @@ object PaymentService {
         to: BankAccount
     ): F[Either[Error, Payment]] =
       for {
-        receipt <-
-          rail
-            .transfer(from, to, inv.totalMinor, inv.currency, s"inv:${inv.number.value}")
-            .attempt
+        // The payment's own values, so that a repeated transfer is the same as the first.
+        answer <- rail
+                    .transfer(
+                      payment.id,
+                      from,
+                      to,
+                      payment.amountMinor,
+                      payment.currency,
+                      s"inv:${inv.number.value}"
+                    )
+                    .attempt
         at  <- Clock[F].realTimeInstant
-        out <- receipt match {
-                 case Right(r) =>
+        out <- answer match {
+                 case Right(Right(receipt)) =>
                    payments
-                     .complete(payment, r.status, Some(r.railRef), None, at)
+                     .complete(payment, receipt.status, Some(receipt.railRef), None, at)
                      .map(Right(_))
+                 case Right(Left(refused)) =>
+                   payments
+                     .complete(payment, PaymentStatus.Failed, None, Some(refused.reason), at)
+                     .as(Left(Error.RailFailure))
                  case Left(err) =>
                    val msg = Option(err.getMessage).getOrElse(err.getClass.getSimpleName)
                    payments
-                     .complete(payment, PaymentStatus.Failed, None, Some(msg), at)
-                     .as(Left(Error.RailFailure))
+                     .noteUnknown(payment, s"no answer from the rail: $msg")
+                     .as(Left(Error.OutcomeUnknown))
                }
       } yield out
 

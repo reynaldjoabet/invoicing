@@ -1,6 +1,6 @@
 package invoicing.db
 
-import java.time.{Instant, OffsetDateTime, ZoneOffset}
+import java.time.{Duration, Instant, OffsetDateTime, ZoneOffset}
 
 import cats.effect.*
 import cats.syntax.all.*
@@ -15,11 +15,15 @@ trait Payments[F[_]] {
   /**
     * Stores a new payment before any money moves. At most one payment per invoice is open at a
     * time, so two requests at once can't both charge the payer.
+    *
+    * When an earlier payment from the same account never got a result, returns that one instead of
+    * `p`: its transfer must be repeated under the same key, not started anew.
     */
   def start(p: Payment, payerId: BusinessId): F[Either[Payments.StartRefused, Payment]]
 
   /**
-    * Records the rail's answer. A captured payment settles its invoice in the same transaction.
+    * Records the rail's answer. A captured payment settles its invoice in the same transaction. If
+    * a repeated transfer has recorded a result already, returns the payment as it is.
     */
   def complete(
       p: Payment,
@@ -28,6 +32,11 @@ trait Payments[F[_]] {
       failure: Option[String],
       at: Instant
   ): F[Payment]
+
+  /**
+    * Notes why there is no answer from the rail. The payment stays open.
+    */
+  def noteUnknown(p: Payment, reason: String): F[Unit]
 
   def find(id: PaymentId): F[Option[Payment]]
 
@@ -71,6 +80,18 @@ object Payments {
   // payments.failure_reason is varchar(512); a longer text would fail the whole update.
   private inline val FailureReasonLength = 512
 
+  // Before this a transfer is probably still running.
+  private val RepeatAfter = Duration.ofMinutes(1)
+
+  // Providers forget an idempotency key after 24 hours, and would then move the money again.
+  private val RepeatBefore = Duration.ofHours(23)
+
+  private def repeatable(open: Payment, wanted: Payment): Boolean = {
+    val age = Duration.between(open.initiatedAt, wanted.initiatedAt)
+    open.status == PaymentStatus.Initiated && open.bankAccountId == wanted.bankAccountId &&
+    age.compareTo(RepeatAfter) >= 0 && age.compareTo(RepeatBefore) < 0
+  }
+
   def make[F[_]: Concurrent](pool: Resource[F, Session[F]]): Payments[F] = new Payments[F] {
 
     def start(p: Payment, payerId: BusinessId): F[Either[StartRefused, Payment]] =
@@ -80,9 +101,10 @@ object Payments {
             case None                            => refuse(StartRefused.InvoiceNotFound)
             case Some(status) if !status.payable => refuse(StartRefused.NotPayable)
             case Some(_)                         =>
-              s.unique(hasOpenPayment)(p.invoiceId).flatMap {
-                case true  => refuse(StartRefused.AlreadyInProgress)
-                case false => s.unique(Q.insert)(p).map(Right(_))
+              s.option(Q.openPayment)(p.invoiceId).flatMap {
+                case None                              => s.unique(Q.insert)(p).map(Right(_))
+                case Some(open) if repeatable(open, p) => Concurrent[F].pure(Right(open))
+                case Some(_)                           => refuse(StartRefused.AlreadyInProgress)
               }
           }
         }
@@ -103,17 +125,27 @@ object Payments {
         s.transaction.surround {
           for {
             // Same order as `start` and `Invoices.cancel`: the invoice first, then its payments.
-            _     <- s.unique(Q.lockInvoiceById)(p.invoiceId)
-            saved <- s.unique(Q.complete)(
-                       (status, railRef, failure.map(_.take(FailureReasonLength)), when, p.id)
-                     )
-            _ <- Concurrent[F].whenA(status == PaymentStatus.Captured)(
-                   s.execute(Q.markPaid)((when, p.invoiceId)).flatMap(expectOneRow[F])
-                 )
+            _        <- s.unique(Q.lockInvoiceById)(p.invoiceId)
+            recorded <- s.option(Q.complete)(
+                          (status, railRef, failure.map(_.take(FailureReasonLength)), when, p.id)
+                        )
+            saved <- recorded match {
+                       case None    => s.unique(Q.byId)(p.id)
+                       case Some(r) =>
+                         Concurrent[F]
+                           .whenA(status == PaymentStatus.Captured)(
+                             s.execute(Q.markPaid)((when, p.invoiceId)).flatMap(expectOneRow[F])
+                           )
+                           .as(r)
+                     }
           } yield saved
         }
       }
     }
+
+    // No row changes when a repeated transfer has recorded the result meanwhile, which is fine.
+    def noteUnknown(p: Payment, reason: String): F[Unit] =
+      pool.use(_.execute(Q.noteUnknown)((reason.take(FailureReasonLength), p.id))).void
 
     def find(id: PaymentId): F[Option[Payment]] =
       pool.use(_.option(Q.byId)(id))
@@ -149,6 +181,15 @@ object Payments {
       sql"INSERT INTO payments ($columns) VALUES ${paymentC.values} RETURNING $columns".query(
         paymentC
       )
+
+    val openPayment: Query[InvoiceId, Payment] =
+      sql"""SELECT $columns FROM payments
+            WHERE invoice_id = $invoiceIdC AND status IN ('initiated','authorised')
+            ORDER BY initiated_at, id LIMIT 1""".query(paymentC)
+
+    val noteUnknown: Command[(String, PaymentId)] =
+      sql"""UPDATE payments SET failure_reason = ${varchar(512)}
+            WHERE id = $paymentIdC AND status = 'initiated'""".command
 
     val byId: Query[PaymentId, Payment] =
       sql"SELECT $columns FROM payments WHERE id = $paymentIdC".query(paymentC)

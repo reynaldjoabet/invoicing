@@ -66,9 +66,15 @@ The rail is called with no database connection held. `Payments.complete` then
 records the result and marks the invoice paid in one transaction. Repeated or
 simultaneous `pay` calls get a 409.
 
-If the server dies during the transfer, the payment stays `initiated` and the
-invoice can't be paid again or cancelled until someone has checked with the rail
-what happened. There is no job for that yet.
+Only a definite refusal by the rail (502) makes a payment `failed`. If the rail
+doesn't answer (504) or the server dies during the transfer, the money may have
+moved, so the payment stays `initiated` and the invoice can't be cancelled.
+Paying again from the same account, between 1 minute and 23 hours later, repeats
+the same transfer with the payment's id as idempotency key, and records its
+result. Until then, or from another account, `pay` gets a 409. After 23 hours
+someone has to check with the rail, because providers forget a key after 24
+hours. A real `PaymentRail` must pass the key on. No job repeats these transfers
+by itself yet.
 
 ## API
 

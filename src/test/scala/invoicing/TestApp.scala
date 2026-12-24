@@ -19,8 +19,8 @@ import skunk.Session
   */
 final class TestApp(
     val pool: Resource[IO, Session[IO]],
-    val transfers: Ref[IO, Int],
-    transfer: IO[PaymentRail.Receipt]
+    val transfers: Ref[IO, List[PaymentId]],
+    transfer: IO[TestApp.Answer]
 ) {
 
   val users: Users[IO]               = Users.make(pool)
@@ -33,12 +33,13 @@ final class TestApp(
 
   private val rail: PaymentRail[IO] = new PaymentRail[IO] {
     def transfer(
+        key: PaymentId,
         from: BankAccount,
         to: BankAccount,
         amount: AmountMinor,
         currency: CurrencyCode,
         reference: String
-    ): IO[PaymentRail.Receipt]                                       = transfers.update(_ + 1) *> TestApp.this.transfer
+    ): IO[TestApp.Answer]                                            = transfers.update(key :: _) *> TestApp.this.transfer
     def refund(railRef: String, amount: AmountMinor): IO[Unit]       = IO.unit
     def fxRate(from: CurrencyCode, to: CurrencyCode): IO[BigDecimal] = IO.pure(BigDecimal(1))
   }
@@ -193,13 +194,15 @@ object TestApp {
     TaxBps(1900)
   )
 
-  val captured: IO[PaymentRail.Receipt] =
-    IO.pure(PaymentRail.Receipt("rail_test", PaymentStatus.Captured))
+  type Answer = Either[PaymentRail.Refused, PaymentRail.Receipt]
 
-  def make(transfer: IO[PaymentRail.Receipt] = captured): Resource[IO, TestApp] =
+  val captured: IO[Answer] =
+    IO.pure(Right(PaymentRail.Receipt("rail_test", PaymentStatus.Captured)))
+
+  def make(transfer: IO[TestApp.Answer] = captured): Resource[IO, TestApp] =
     for {
       pool      <- TestDatabase.pool
-      transfers <- Resource.eval(Ref.of[IO, Int](0))
+      transfers <- Resource.eval(Ref.of[IO, List[PaymentId]](Nil))
     } yield TestApp(pool, transfers, transfer)
 
   def right[A](result: Either[Any, A]): IO[A] =

@@ -41,14 +41,23 @@ trait PaymentRail[F[_]] {
 
   /**
     * Debit the payer's account, credit the biller's account.
+    *
+    * `key` is the idempotency key. An implementation passes it to the provider, which has to
+    * remember it for at least 24 hours: calling again with the same key returns the first
+    * transfer's result and moves no more money.
+    *
+    * `Left` only when the provider said that no money moved. Anything else that goes wrong, such as
+    * a timeout or a lost connection, is a raised error, and means that the outcome is unknown. The
+    * implementation sets the timeout.
     */
   def transfer(
+      key: PaymentId,
       from: BankAccount,
       to: BankAccount,
       amount: AmountMinor,
       currency: CurrencyCode,
       reference: String
-  ): F[PaymentRail.Receipt]
+  ): F[Either[PaymentRail.Refused, PaymentRail.Receipt]]
 
   def refund(railRef: String, amount: AmountMinor): F[Unit]
 
@@ -63,17 +72,21 @@ object PaymentRail {
 
   final case class Receipt(railRef: String, status: PaymentStatus)
 
+  /**
+    * The provider's definite no: no money moved.
+    */
+  final case class Refused(reason: String)
+
   def sandbox[F[_]: Sync]: F[PaymentRail[F]] = Sync[F].pure(new PaymentRail[F] {
     def transfer(
+        key: PaymentId,
         from: BankAccount,
         to: BankAccount,
         amount: AmountMinor,
         currency: CurrencyCode,
         reference: String
-    ): F[Receipt] =
-      Sync[F].delay(
-        Receipt("rail_" + UuidGen.next().toString.take(20), PaymentStatus.Captured)
-      )
+    ): F[Either[Refused, Receipt]] =
+      Sync[F].pure(Right(Receipt(s"rail_${key.value}", PaymentStatus.Captured)))
     def refund(railRef: String, amount: AmountMinor): F[Unit]       = Sync[F].unit
     def fxRate(from: CurrencyCode, to: CurrencyCode): F[BigDecimal] = Sync[F].pure(BigDecimal(1))
   })

@@ -130,6 +130,7 @@ final class Routes[F[_]: Concurrent: Clock](
       case InvoiceNotFound                                                                    => NotFound(errorBody(error))
       case NotPayable | PaymentInProgress                                                     => Conflict(errorBody(error))
       case RailFailure                                                                        => BadGateway(errorBody(error))
+      case OutcomeUnknown                                                                     => GatewayTimeout(errorBody(error))
       case BankAccountNotFound | BankAccountMismatch | BillerNotApproved | BillerHasNoAccount =>
         BadRequest(errorBody(error))
     }
